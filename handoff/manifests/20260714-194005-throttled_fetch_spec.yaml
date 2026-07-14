@@ -1,0 +1,8 @@
+project: throttled-fetch
+commit: 'feat(throttled_fetch): add __init__, refactor group_for, rewrite pack_jobs
+  as LPT'
+files:
+- src: throttled-fetch/handoff/claude_code/throttled_fetch_spec_init_and_cleanup.md
+  dst: handoff/claude_code/throttled_fetch_spec_init_and_cleanup.md
+- src: throttled-fetch/CLAUDE_WORKFLOW.md
+  dst: CLAUDE_WORKFLOW.md
