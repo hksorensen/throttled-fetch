@@ -1,0 +1,81 @@
+# Secrets og API-nøgler
+*.key
+.env
+api_key.yaml
+api_keys.yaml
+credentials.yaml
+secrets.yaml
+
+# Data og output (typisk for store til git)
+data/
+output/
+results/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.Python
+
+# Jupyter
+.ipynb_checkpoints/
+*-checkpoint.ipynb
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# macOS
+.DS_Store
+.AppleDouble
+
+# Virtuelle miljøer
+venv/
+env/
+.venv/
+
+# Temp
+*.tmp
+*.bak
+*.log
+
+# dh4pmp
+configs/config.yaml
+handoff/.current_session_id
+handoff/return-*.zip
+.dh4pmp_setup.sh
+
+# LaTeX hjælpefiler
+*.aux
+*.bbl
+*.blg
+*.fls
+*.fdb_latexmk
+*.out
+*.toc
+*.synctex.gz
+*.bcf
+*.run.xml
+*.nav
+*.snm
+*.vrb
+*.lof
+*.lot
+
+# Arkiver (handoff/archives og code_uploads ignoreres, ikke resten)
+handoff/archives/
+handoff/code_uploads/
+
+# Node / Claude Code runtime
+node-compile-cache/
+node_modules/
+.node_repl_history

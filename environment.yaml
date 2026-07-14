@@ -1,0 +1,31 @@
+name: throttled_fetch
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - jupyter
+  - ipykernel
+  - pip:
+    - -e .
+    - doit
+    - black
+    - ruff
+    - pytest
+
+# dh4pmp local packages
+# Uncomment lines and run `dh4pmp project check` to install via pip install -e.
+# dh4pmp_local:
+#   - /Users/fvb832/Documents/dh4pmp-cli
+#   - /Users/fvb832/Documents/dh4pmp/packages/dh4pmp-config
+#   # - /Users/fvb832/Documents/dh4pmp/packages/api_clients
+#   # - /Users/fvb832/Documents/dh4pmp/packages/arxiv_metadata
+#   # - /Users/fvb832/Documents/dh4pmp/packages/bibtex_utils
+#   # - /Users/fvb832/Documents/dh4pmp/packages/caching
+#   # - /Users/fvb832/Documents/dh4pmp/packages/db_utils
+#   # - /Users/fvb832/Documents/dh4pmp/packages/latex_utils
+#   # - /Users/fvb832/Documents/dh4pmp/packages/network_utils
+#   # - /Users/fvb832/Documents/dh4pmp/packages/pdf_fetcher
+#   # - /Users/fvb832/Documents/dh4pmp/packages/plotting_utils
+#   # - /Users/fvb832/Documents/dh4pmp/packages/remote_utils
