@@ -1,0 +1,73 @@
+project: throttled_fetch
+commit: "feat(throttled_fetch): add __init__, refactor group_for, rewrite pack_jobs as LPT
+
+- feat: add __init__.py with version and public exports
+- feat: group_for as overridable instance method on BulkDownloader
+- feat: BulkDownloader.prepare() convenience method
+- refactor: pack_jobs rewritten as direct LPT without bin_by_key
+- fix: patch path in tests updated to throttled_fetch.throttled_fetch.requests
+- fix: stale bulk_downloader reference in module docstring
+- chore: translate all docstrings to English
+- chore: bump version to 0.1.1, add curl_cffi and tqdm to dependencies
+- test: add test_pack_jobs_lpt_balances_bins and test_pack_jobs_preserves_shared_throttle"
+summary: "Init, cleanup, and refactor per throttled_fetch_spec_init_and_cleanup.md"
+details: |
+  Implemented all 8 items from the init/cleanup spec:
+  - Added throttled_fetch/__init__.py exporting __version__, BulkDownloader,
+    parse_manifest, ManifestItem (StemDownloader intentionally not exported).
+  - Bumped version to 0.1.1 in pyproject.toml; added curl_cffi and tqdm to
+    dependencies.
+  - Fixed stale `bulk_downloader` import in the module docstring example
+    (now `throttled_fetch`), and updated the example to use the new
+    `BulkDownloader.prepare()` convenience method.
+  - Translated all Danish docstrings and inline comments in
+    throttled_fetch/throttled_fetch.py to English.
+  - Removed the free function `default_group`; added `group_for` as an
+    overridable instance method on `BulkDownloader`. `split_oversized` now
+    takes `key_fn` as a required parameter (no default). Added
+    `BulkDownloader.prepare(manifest, num_threads, max_seconds)` which
+    combines `split_oversized` + `pack_jobs` using `self.group_for`.
+    `build_report` now calls `self.group_for(item)`.
+  - Rewrote `pack_jobs` as a direct LPT loop over Jobs, no longer routed
+    through `bin_by_key` (kept as an internal utility, still used
+    internally by nothing else in this module but retained per spec).
+  - Updated tests/test_throttled_fetch.py:
+    - Import path changed to `from throttled_fetch.throttled_fetch import
+      (...)` since `split_oversized`, `pack_jobs`, `StemDownloader`,
+      `DomainThrottle`, `Storage`, `bin_by_key` are internal, not part of
+      the public package export surface (`throttled_fetch/__init__.py`
+      only exports `BulkDownloader`, `parse_manifest`, `ManifestItem`).
+    - `curl_cffi.requests` imported directly instead of via the
+      `throttled_fetch` namespace.
+    - All `patch(...)` calls retargeted to
+      `throttled_fetch.throttled_fetch.requests.Session.get`.
+    - `default_group` calls replaced with a `StemDownloader` instance's
+      `group_for` method in the two group tests.
+    - Added a `_group_for` test helper and threaded `key_fn=_group_for`
+      through every `split_oversized(...)` call (now required).
+    - Added `test_pack_jobs_lpt_balances_bins` and
+      `test_pack_jobs_preserves_shared_throttle`.
+  - Ran `dh4pmp project readme --mode refresh` to regenerate the
+    `<!-- BEGIN_API_DOCS -->` section of README.md.
+  - Updated CLAUDE_WORKFLOW.md: Task 1 marked done, status updated.
+
+  Verification: all changed files pass `python -m py_compile`. Could not
+  run the pytest suite — `curl_cffi`, `tqdm`, and `pandas` are not
+  installed in the `throttled_fetch` conda environment (see notes below).
+files:
+  - throttled_fetch/__init__.py
+  - throttled_fetch/throttled_fetch.py
+  - tests/test_throttled_fetch.py
+  - pyproject.toml
+  - README.md
+  - CLAUDE_WORKFLOW.md
+notes: |
+  Could not execute the test suite: `curl_cffi`, `tqdm`, and `pandas` are
+  not importable in the `throttled_fetch` conda environment. curl_cffi and
+  tqdm are now hard dependencies (added to pyproject.toml per this spec);
+  pandas remains an intentional soft/local-import dependency inside
+  `build_report` only, unchanged from before this session. To install and
+  verify locally:
+    pip install -e ~/Documents/dh4pmp/packages/throttled-fetch --break-system-packages -q
+    pip install pandas --break-system-packages -q
+  Syntax of all modified files was verified with `python -m py_compile`.

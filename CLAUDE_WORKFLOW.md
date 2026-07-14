@@ -2,10 +2,10 @@
 Opdateret: 2026-07-14
 
 ## Status
-Session 1 — spec klar til Code.
+Session 1 — Task 1 implemented.
 
 ## Kendte todos
-- [ ] Task 1: Init, cleanup og refactor (se handoff/claude_code/throttled_fetch_spec_init_and_cleanup.md)
+- [x] Task 1: Init, cleanup og refactor (se handoff/claude_code/throttled_fetch_spec_init_and_cleanup.md)
 
 ## session_files
 session_files: []

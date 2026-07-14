@@ -1,36 +1,32 @@
 """
-throttled_fetch — domæne-partitioneret, trådbaseret, filsystem som cache.
+throttled_fetch — domain-partitioned, threaded, filesystem-cached bulk downloader.
 
-Rate-limited, trådbaseret bulk-download af filer spredt over mange
-forskellige servere (fx PDF'er fra forlags-URL'er). Grupperer manifest-
-items efter server (default: URL-host), tildeler én tråd pr. gruppe
-(eller flere for oversize-grupper, med delt cooldown), og bruger selve
-filsystemet som cache — en genkørsel forsøger kun det, der endnu ikke
-er markeret som hentet eller fejlet.
+Rate-limited, threaded bulk download of files spread across many
+different servers (e.g. PDFs from publisher URLs). Groups manifest
+items by server (default: URL host), assigns one thread per group
+(or several for oversized groups, sharing a cooldown), and uses the
+filesystem itself as a cache — a rerun only attempts what has not yet
+been marked as fetched or failed.
 
-Bedst egnet til korpora spredt over mange domæner. For et enkelt-domæne
-korpus (fx udelukkende arXiv) giver tråd-parallellisme ingen reel
-fordel ud over simpel sekventiel hentning med cooldown — se
-DomainThrottle for hvorfor.
+Best suited to corpora spread across many domains. For a single-domain
+corpus (e.g. arXiv only), thread parallelism gives no real advantage
+over simple sequential fetching with a cooldown — see DomainThrottle
+for why.
 
-Eksempel:
+Example:
 
     from pathlib import Path
-    from bulk_downloader import (
-        parse_manifest, split_oversized, pack_jobs, StemDownloader,
-    )
+    from throttled_fetch import parse_manifest, StemDownloader
 
-    records = [...]  # liste af dicts med doi/url/stem (+ evt. group)
+    records = [...]  # list of dicts with doi/url/stem (+ optional group)
     manifest = parse_manifest(records)
-
-    jobs = split_oversized(manifest, cooldown_sec=1.5, max_seconds=20 * 60)
-    thread_bins = pack_jobs(jobs, num_threads=16)
 
     downloader = StemDownloader(
         output_dir=Path("/Volumes/ExtDisk/diagram-transitions/pdfs"),
         failed_dir=Path("/Volumes/ExtDisk/diagram-transitions/failed"),
         cooldown_sec=1.5,
     )
+    thread_bins = downloader.prepare(manifest, num_threads=16, max_seconds=20 * 60)
     results = downloader.run(thread_bins)
     report = downloader.build_report(manifest)
 """
@@ -66,14 +62,14 @@ class ManifestItem:
     doi: str
     url: str
     stem: str
-    group: str | None = None  # eksplicit override; default afledes dovent, se default_group
+    group: str | None = None  # explicit override; default is derived lazily, see BulkDownloader.group_for
 
 
 def parse_manifest(records: list[dict]) -> list[ManifestItem]:
-    """Validér og konvertér rå dicts (fx fra JSON/pandas) til ManifestItem.
-    Fejler tidligt ved manglende nøgler, ugyldig URL, eller duplikeret
-    doi/stem — billigt at fange her (O(n)) frem for at lade det smutte
-    igennem som en kryptisk curl_cffi-fejl eller filnavnekollision senere.
+    """Validate and convert raw dicts (e.g. from JSON/pandas) into ManifestItem.
+    Fails early on missing keys, invalid URL, or duplicated doi/stem — cheap
+    to catch here (O(n)) rather than letting it slip through as a cryptic
+    curl_cffi error or filename collision later.
     """
     items: list[ManifestItem] = []
     seen_dois: set[str] = set()
@@ -82,16 +78,16 @@ def parse_manifest(records: list[dict]) -> list[ManifestItem]:
     for i, r in enumerate(records):
         missing = REQUIRED_KEYS - r.keys()
         if missing:
-            raise ValueError(f"record {i} mangler nøgler: {missing}")
+            raise ValueError(f"record {i} is missing keys: {missing}")
 
         doi, stem, url = r["doi"], r["stem"], r["url"]
 
         if urlparse(url).scheme not in ("http", "https"):
-            raise ValueError(f"record {i} har ugyldig URL (mangler http/https): {url!r}")
+            raise ValueError(f"record {i} has an invalid URL (missing http/https): {url!r}")
         if doi in seen_dois:
-            raise ValueError(f"duplikeret doi: {doi!r}")
+            raise ValueError(f"duplicate doi: {doi!r}")
         if stem in seen_stems:
-            raise ValueError(f"duplikeret stem: {stem!r}")
+            raise ValueError(f"duplicate stem: {stem!r}")
         seen_dois.add(doi)
         seen_stems.add(stem)
 
@@ -100,12 +96,12 @@ def parse_manifest(records: list[dict]) -> list[ManifestItem]:
     return items
 
 
-# ---- 2) Generisk LPT-binning (uafhængig af download-logik) -------------
+# ---- 2) Generic LPT binning (independent of download logic) -------------
 
 def bin_by_key(items, key_fn, n_bins: int, weight_fn=None) -> list[list]:
-    """Fordel items i n_bins lister via Longest-Processing-Time-first,
-    grupperet efter key_fn (items med samme nøgle splittes ALDRIG over
-    flere bins). weight_fn default = 1 pr. item (dvs. optæl antal).
+    """Distribute items into n_bins lists via Longest-Processing-Time-first,
+    grouped by key_fn (items sharing a key are NEVER split across multiple
+    bins). weight_fn defaults to 1 per item (i.e. counts items).
     """
     weight_fn = weight_fn or (lambda _: 1)
 
@@ -130,13 +126,14 @@ def bin_by_key(items, key_fn, n_bins: int, weight_fn=None) -> list[list]:
     return bins
 
 
-# ---- 3) Cooldown-koordinering for splittede domæner ---------------------
+# ---- 3) Cooldown coordination for split domains ---------------------
 
 @dataclass
 class DomainThrottle:
-    """Delt cooldown-state for ét domæne, der er splittet over flere
-    tråde. Bruges KUN til oversize-domæner — almindelige bins er alene
-    om deres domæne i egen tråd og har ikke brug for dette.
+    """Shared cooldown state for a single domain that has been split
+    across multiple threads. Used ONLY for oversized domains — regular
+    bins have exclusive access to their domain within their own thread
+    and don't need this.
     """
     cooldown_sec: float
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -152,32 +149,27 @@ class DomainThrottle:
 
 @dataclass
 class Job:
-    """Én udførelses-enhed: en liste af ManifestItems plus en evt. delt
-    throttle (sat hvis flere Jobs deler samme gruppe, dvs. domænet er
-    splittet over flere tråde).
+    """A single unit of execution: a list of ManifestItems plus an optional
+    shared throttle (set if several Jobs share the same group, i.e. the
+    domain has been split across multiple threads).
     """
     items: list[ManifestItem]
     throttle: DomainThrottle | None = None
 
 
-# ---- 4) Binning-pipeline -------------------------------------------------
+# ---- 4) Binning pipeline -------------------------------------------------
 
-def default_group(item: ManifestItem) -> str:
-    """Standard-grupperingsnøgle: eksplicit override hvis givet, ellers
-    URL'ens host. Beregnes dovent, når en gruppering rent faktisk skal
-    bruges (binning, rapportering) — ikke gemt permanent på ManifestItem,
-    da gruppering er en egenskab ved *strategien*, ikke ved dataen selv.
-    """
-    return item.group or urlparse(item.url).netloc
-
-
-def split_oversized(manifest: list[ManifestItem], cooldown_sec: float,
-                     max_seconds: float, key_fn=default_group) -> list[Job]:
-    """Gruppér manifest efter key_fn (default: default_group). Grupper
-    hvis forventede tid (n_items * cooldown_sec) overstiger max_seconds
-    splittes i k nogenlunde lige store Jobs, der deler én DomainThrottle.
-    Øvrige grupper bliver ét Job uden throttle (tråd-eksklusiv adgang,
-    en simpel sleep er nok).
+def split_oversized(
+    manifest: list[ManifestItem],
+    cooldown_sec: float,
+    max_seconds: float,
+    key_fn: Callable[[ManifestItem], str],
+) -> list[Job]:
+    """Group manifest by key_fn. Groups whose expected duration
+    (n_items * cooldown_sec) exceeds max_seconds are split into k
+    roughly equal Jobs sharing one DomainThrottle. Other groups become
+    a single Job with no throttle (thread-exclusive access, a plain
+    sleep is enough).
     """
     groups: dict[str, list[ManifestItem]] = {}
     for item in manifest:
@@ -200,19 +192,24 @@ def split_oversized(manifest: list[ManifestItem], cooldown_sec: float,
 
 
 def pack_jobs(jobs: list[Job], num_threads: int) -> list[list[Job]]:
-    """LPT-pak Jobs (vægtet efter itemtal) over num_threads tråd-bins.
-    Jobs der deler throttle kan sagtens havne i samme tråd-bin — det
-    er harmløst, blot sekventielt udførelse i den tråd.
+    """Distribute Jobs across num_threads thread-bins using
+    Longest-Processing-Time-first (LPT). Each Job is an atomic unit;
+    Jobs sharing a DomainThrottle may safely land in the same bin
+    (they execute sequentially in that thread, which is harmless).
     """
-    return bin_by_key(
-        jobs,
-        key_fn=id,  # hvert Job er sin egen gruppe ift. bin_by_key
-        n_bins=num_threads,
-        weight_fn=lambda job: len(job.items),
-    )
+    sorted_jobs = sorted(jobs, key=lambda j: len(j.items), reverse=True)
+    bins: list[list[Job]] = [[] for _ in range(num_threads)]
+    bin_totals = [0] * num_threads
+
+    for job in sorted_jobs:
+        i = min(range(num_threads), key=lambda b: bin_totals[b])
+        bins[i].append(job)
+        bin_totals[i] += len(job.items)
+
+    return bins
 
 
-# ---- 5) Resultat ----------------------------------------------------------
+# ---- 5) Result ----------------------------------------------------------
 
 @dataclass
 class BinResult:
@@ -224,9 +221,9 @@ class BinResult:
 # ---- 6) Storage -----------------------------------------------------------
 
 class Storage:
-    """Filsystem-baseret lagring: success = <id>.<extension> findes,
-    failure = <id>.json findes. Adskilt fra BulkDownloader for at kunne
-    testes isoleret uden HTTP og tråde.
+    """Filesystem-based storage: success = <id>.<extension> exists,
+    failure = <id>.json exists. Separated from BulkDownloader so it can
+    be tested in isolation without HTTP or threads.
     """
 
     def __init__(self, output_dir: Path, failed_dir: Path, extension: str = "pdf"):
@@ -248,7 +245,7 @@ class Storage:
         target = self.success_path(id_)
         tmp = target.with_suffix(target.suffix + ".tmp")
         tmp.write_bytes(content)
-        tmp.rename(target)  # atomisk — crash midt i giver ikke falsk cache-hit
+        tmp.rename(target)  # atomic — a crash mid-write does not produce a false cache-hit
 
     def persist_failure(self, id_: str, url: str, status: int | None,
                          error: str | None, **extra) -> None:
@@ -265,11 +262,11 @@ class Storage:
         return self.success_path(id_).exists() or self.failure_path(id_).exists()
 
     def retry_transient_failures(self) -> int:
-        """Ryd markørfiler for forbindelses-niveau-fejl (status=null i
-        JSON'en — DNS, TLS, timeout m.m.), så de forsøges igen ved næste
-        run(). Rører IKKE ægte HTTP-fejl (404/403/...) — de er et signal
-        om selve URL'en, ikke om netværket i øjeblikket.
-        Returnerer antal ryddede markører.
+        """Clear marker files for connection-level failures (status=null in
+        the JSON — DNS, TLS, timeout, etc.), so they are retried on the next
+        run(). Does NOT touch genuine HTTP errors (404/403/...) — those are
+        a signal about the URL itself, not about the network at this moment.
+        Returns the number of cleared markers.
         """
         n_cleared = 0
         for marker in self.failed_dir.glob("*.json"):
@@ -283,9 +280,9 @@ class Storage:
 # ---- 7) Downloader (abstract) ---------------------------------------------
 
 DEFAULT_HEADERS = {
-    # Mange forlags-WAF'er (Cloudflare/Akamai/PerimeterX) blokerer default
-    # "python-requests/x.x" User-Agent, uanset om indholdet reelt er open
-    # access — det er bot-detektion, ikke en license-check.
+    # Many publisher WAFs (Cloudflare/Akamai/PerimeterX) block the default
+    # "python-requests/x.x" User-Agent regardless of whether the content is
+    # actually open access — it's bot detection, not a license check.
     "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                    "AppleWebKit/537.36 (KHTML, like Gecko) "
                    "Chrome/124.0.0.0 Safari/537.36"),
@@ -294,10 +291,10 @@ DEFAULT_HEADERS = {
 
 
 class BulkDownloader(ABC):
-    """Basisklasse for rate-limited, trådbaseret bulk-download med
-    filsystem som cache, via en Storage-instans.
+    """Base class for rate-limited, threaded bulk download with the
+    filesystem as cache, via a Storage instance.
 
-    Underklasser SKAL implementere `id_for`.
+    Subclasses MUST implement `id_for`.
     """
 
     def __init__(self, output_dir: Path, failed_dir: Path,
@@ -315,17 +312,37 @@ class BulkDownloader(ABC):
 
     @abstractmethod
     def id_for(self, item: ManifestItem) -> str:
-        """Afled sti-sikkert filnavn (uden extension) for ét manifest-item."""
+        """Derive a path-safe filename (without extension) for a single manifest item."""
 
-    # -- kerne --------------------------------------------------------------
+    # -- grouping -------------------------------------------------------------
+
+    def group_for(self, item: ManifestItem) -> str:
+        """Return the throttle-group key for an item.
+        Default: explicit item.group override if set, otherwise URL netloc.
+        Subclasses may override to implement custom grouping strategies.
+        """
+        return item.group or urlparse(item.url).netloc
+
+    def prepare(
+        self,
+        manifest: list[ManifestItem],
+        num_threads: int,
+        max_seconds: float,
+    ) -> list[list[Job]]:
+        """Convenience: split_oversized + pack_jobs in one call."""
+        jobs = split_oversized(manifest, self.cooldown_sec, max_seconds,
+                                key_fn=self.group_for)
+        return pack_jobs(jobs, num_threads)
+
+    # -- core --------------------------------------------------------------
 
     def download_one(self, item: ManifestItem, session: requests.Session) -> str:
-        """"ok" | "failed" | "skipped". Håndterer 200 (success, evt.
-        afvist af content_validator), 202 (forsøg igen op til
-        max_202_retries gange — nogle forlags-platforme genererer
-        PDF'en on-demand, andre bruger 202 som bot-flare), øvrige
-        HTTP-statuskoder og netværks-exceptions (som "failed"). Ingen
-        af delene må stoppe resten af tråden.
+        """"ok" | "failed" | "skipped". Handles 200 (success, possibly
+        rejected by content_validator), 202 (retry up to max_202_retries
+        times — some publisher platforms generate the PDF on demand,
+        others use 202 as a bot flare), other HTTP status codes, and
+        network exceptions (all as "failed"). None of these may stop the
+        rest of the thread.
         """
         id_ = self.id_for(item)
         if self.storage.already_attempted(id_):
@@ -343,7 +360,7 @@ class BulkDownloader(ABC):
                 if self.content_validator is not None and not self.content_validator(resp.content):
                     self.storage.persist_failure(
                         id_, item.url, status=200,
-                        error="modtog 200, men indhold bestod ikke content_validator",
+                        error="received 200, but content failed content_validator",
                     )
                     return "failed"
                 self.storage.persist_success(id_, resp.content)
@@ -357,7 +374,7 @@ class BulkDownloader(ABC):
             if resp.status_code == 202:
                 self.storage.persist_failure(
                     id_, item.url, status=202,
-                    error=f"udtømte {self.max_202_retries} forsøg, stadig under generering",
+                    error=f"exhausted {self.max_202_retries} attempts, still generating",
                     retries=attempts_202,
                 )
                 return "failed"
@@ -367,7 +384,7 @@ class BulkDownloader(ABC):
 
     def _run_thread_bin(self, jobs: list[Job], pbar: tqdm) -> BinResult:
         result = BinResult()
-        with requests.Session(impersonate="chrome") as session:  # genbrug forbindelse pr. tråd
+        with requests.Session(impersonate="chrome") as session:  # reuse connection per thread
             session.headers.update(self.headers)
             for job in jobs:
                 for item in job.items:
@@ -385,12 +402,13 @@ class BulkDownloader(ABC):
         return result
 
     def build_report(self, manifest: list[ManifestItem]):
-        """DataFrame-oversigt over hele manifestet, afledt af filsystemets
-        tilstand lige nu. Kolonner: doi, stem, url, group, status
-        ('ok'/'failed'/'not_attempted'), http_status, error. Udtømt 202
-        tælles som 'failed' (bot-flare, ikke reel ventetid — bekræftet
-        ved at en browser henter samme URL fint), men 'retries' står i
-        selve fejl-JSON'en som diagnostik. Kræver pandas (lokalt import).
+        """DataFrame overview of the whole manifest, derived from the
+        current state of the filesystem. Columns: doi, stem, url, group,
+        status ('ok'/'failed'/'not_attempted'), http_status, error.
+        An exhausted 202 counts as 'failed' (bot flare, not a genuine wait
+        — confirmed by a browser fetching the same URL fine), but
+        'retries' is recorded in the failure JSON itself as diagnostics.
+        Requires pandas (imported locally).
         """
         import pandas as pd
 
@@ -398,7 +416,7 @@ class BulkDownloader(ABC):
         for item in manifest:
             id_ = self.id_for(item)
             row = {"doi": item.doi, "stem": item.stem, "url": item.url,
-                   "group": default_group(item)}
+                   "group": self.group_for(item)}
             if self.storage.success_path(id_).exists():
                 row |= {"status": "ok", "http_status": 200, "error": None}
             elif self.storage.failure_path(id_).exists():
@@ -425,22 +443,22 @@ class BulkDownloader(ABC):
                 try:
                     results.append(f.result())
                 except Exception as e:
-                    # Sidste forsvarslinje: en uventet fejl i selve
-                    # tråd-logikken (ikke en enkelt URL-fejl — dem
-                    # håndterer download_one allerede) må ikke koste
-                    # rapporteringen for resten af batchen.
-                    logger.warning("en tråd fejlede uventet: %r", e)
+                    # Last line of defense: an unexpected error in the thread
+                    # logic itself (not a single URL failure — download_one
+                    # already handles those) must not cost the reporting for
+                    # the rest of the batch.
+                    logger.warning("a thread failed unexpectedly: %r", e)
                     results.append(BinResult())
 
         pbar.close()
         return results
 
 
-# ---- 8) Konkret underklasse: id via stem -------------------------------
+# ---- 8) Concrete subclass: id via stem -------------------------------
 
 class StemDownloader(BulkDownloader):
-    """Bruger ManifestItem.stem direkte som filnavn (allerede unikt
-    valideret af parse_manifest)."""
+    """Uses ManifestItem.stem directly as the filename (already validated
+    as unique by parse_manifest)."""
 
     def id_for(self, item: ManifestItem) -> str:
         return item.stem

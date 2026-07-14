@@ -4,14 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "throttled_fetch"
-version = "0.1.0"
+version = "0.1.1"
 description = ""
 authors = [{name = "Henrik Kragh Sørensen"}]
 requires-python = ">=3.11"
 dependencies = [
-    # Uncomment as needed:
-    # "dh4pmp-config",
-    # "requests",
+    "curl_cffi",
+    "tqdm",
 ]
 
 [tool.black]
