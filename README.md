@@ -117,6 +117,28 @@ Distribute Jobs across num_threads thread-bins using Longest-Processing-Time-fir
 
 ---
 
+## Minimal example
+
+```python
+from pathlib import Path
+from throttled_fetch import parse_manifest, StemDownloader
+
+records = [
+    {"doi": "10.1000/xyz1", "url": "https://example.org/paper1.pdf", "stem": "paper1"},
+    {"doi": "10.1000/xyz2", "url": "https://example.org/paper2.pdf", "stem": "paper2"},
+]
+manifest = parse_manifest(records)
+
+downloader = StemDownloader(
+    output_dir=Path("./pdfs"),
+    failed_dir=Path("./failed"),
+    cooldown_sec=1.5,
+)
+thread_bins = downloader.prepare(manifest, num_threads=4, max_seconds=20 * 60)
+results = downloader.run(thread_bins)
+report = downloader.build_report(manifest)
+```
+
 ## Known limitations
 
 <!-- Freetext — review manually on breaking changes -->
